@@ -3,6 +3,7 @@ from __future__ import annotations
 import json
 import logging
 from pathlib import Path
+from typing import Any
 from uuid import uuid4
 
 import cv2
@@ -58,6 +59,17 @@ class DetectionService:
         # BGR uint8 (convencion OpenCV / ultralytics)
         return image
 
+    # El detector se carga una sola vez (lazy), no en cada request.
+    _detector: Any = None
+
+    def _get_detector(self) -> Any:
+        if self._detector is None:
+            from ultralytics import YOLO  # import lazy: solo se necesita en la Etapa 3
+
+            self._detector = YOLO(self.yolo_model_name)
+            logger.info("Detector YOLO cargado: %s", self.yolo_model_name)
+        return self._detector
+
     # ------------------------------------------------------------------
     # Etapa 3: funciones a implementar
     # ------------------------------------------------------------------
@@ -75,7 +87,24 @@ class DetectionService:
 
         Retorna una lista de ((x1, y1, x2, y2), confidence) en pixeles.
         """
-        raise NotImplementedError("Etapa 3: implementar detect_dogs")
+        detector = self._get_detector()
+        results = detector.predict(
+            image, conf=self.conf_threshold, classes=[self.dog_class_id], verbose=False
+        )
+        detections: list[tuple[tuple[int, int, int, int], float]] = []
+        for result in results:
+            if result.boxes is None:
+                continue
+            xyxy = result.boxes.xyxy.cpu().numpy()  # pixeles de la imagen original
+            confs = result.boxes.conf.cpu().numpy()
+            classes = result.boxes.cls.cpu().numpy()
+            for box, conf, cls in zip(xyxy, confs, classes):
+                if int(cls) != self.dog_class_id:
+                    continue
+                x1, y1, x2, y2 = (int(round(float(v))) for v in box)
+                detections.append(((x1, y1, x2, y2), float(conf)))
+        detections.sort(key=lambda item: item[1], reverse=True)
+        return detections
 
     def classify_detected_dog(self, crop: np.ndarray) -> tuple[str, float]:
         """
@@ -84,7 +113,9 @@ class DetectionService:
 
         El recorte llega en BGR (OpenCV). Retorna (raza, score).
         """
-        raise NotImplementedError("Etapa 3: implementar classify_detected_dog")
+        probs, classes = self.classifier.predict_proba(crop)  # mismo preprocesamiento que el train
+        idx = int(np.argmax(probs))
+        return classes[idx], float(probs[idx])
 
     # ------------------------------------------------------------------
     # Orquestacion provista

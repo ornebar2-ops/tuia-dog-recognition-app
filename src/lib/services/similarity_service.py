@@ -8,7 +8,11 @@ from uuid import uuid4
 
 import cv2
 import numpy as np
+import torch
+import torch.nn as nn
+import torchvision.models as models
 
+from lib.preprocessing import preprocess_bgr_image
 from lib.schemas import EmbeddingRecord, Neighbor, SearchResult
 from lib.storage.base import EmbeddingStoreProtocol
 
@@ -56,6 +60,20 @@ class SimilarityService:
         # BGR uint8 (convencion OpenCV)
         return image
 
+    # Baseline de embeddings: ResNet50 preentrenada en ImageNet (V1, como en la clase 2b) con
+    # fc = Identity -> vector de 2048 dimensiones del avgpool. Se carga una sola vez (lazy).
+    _backbone: nn.Module | None = None
+    _backbone_device: torch.device = torch.device("cpu")
+
+    def _get_backbone(self) -> nn.Module:
+        if self._backbone is None:
+            model = models.resnet50(weights=models.ResNet50_Weights.IMAGENET1K_V1)
+            model.fc = nn.Identity()
+            self._backbone_device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+            self._backbone = model.eval().to(self._backbone_device)
+            logger.info("Baseline ResNet50 cargado en %s", self._backbone_device)
+        return self._backbone
+
     # ------------------------------------------------------------------
     # Etapa 1: funciones a implementar
     # ------------------------------------------------------------------
@@ -72,7 +90,12 @@ class SimilarityService:
           - Recordar que la imagen llega en BGR (OpenCV).
         Retorna una lista de floats de dimension EMBEDDING_DIM.
         """
-        raise NotImplementedError("Etapa 1: implementar extract_embedding")
+        backbone = self._get_backbone()
+        x = preprocess_bgr_image(image, self.image_size).to(self._backbone_device)
+        with torch.no_grad():
+            features = backbone(x)[0].float().cpu().numpy()
+        features = features / max(float(np.linalg.norm(features)), 1e-12)  # norma L2 = 1
+        return features.astype(float).tolist()  # floats de Python, no np.float32
 
     def search_similar_images(self, embedding: list[float], top_k: int) -> list[Neighbor]:
         """
@@ -85,7 +108,21 @@ class SimilarityService:
         Retorna una lista de Neighbor (path, breed, score) ordenada por score
         descendente.
         """
-        raise NotImplementedError("Etapa 1: implementar search_similar_images")
+        if top_k <= 0:
+            return []
+        if hasattr(self.store, "search"):
+            # pgvector: el ranking se resuelve en la base con el operador <=> (distancia coseno).
+            # Los embeddings estan normalizados L2, asi que el orden por coseno y por distancia L2
+            # es el mismo (||a-b||^2 = 2 - 2cos); el score se recalcula igual con la metrica elegida.
+            records = self.store.search(embedding, top_k)
+        else:
+            records = self.store.all()  # JSON: recorrido completo
+        neighbors = [
+            Neighbor(path=r.path, breed=r.breed, score=self.similarity(embedding, r.embedding))
+            for r in records
+        ]
+        neighbors.sort(key=lambda n: n.score, reverse=True)
+        return neighbors[:top_k]
 
     def predict_breed_from_neighbors(self, results: list[Neighbor]) -> tuple[str, float]:
         """
@@ -95,7 +132,22 @@ class SimilarityService:
         Si el mejor score esta por debajo de self.similarity_threshold se
         considera "unknown". Retorna (raza, score).
         """
-        raise NotImplementedError("Etapa 1: implementar predict_breed_from_neighbors")
+        if not results:
+            return "unknown", 0.0
+        best_score = max(n.score for n in results)
+        if best_score < self.similarity_threshold:
+            return "unknown", float(best_score)
+        # Voto ponderado por score. Se normalizan los espacios del nombre ('American  Spaniel')
+        # para que coincida con las clases del clasificador.
+        votes: dict[str, float] = {}
+        scores: dict[str, list[float]] = {}
+        for n in results:
+            breed = " ".join(n.breed.split())
+            votes[breed] = votes.get(breed, 0.0) + max(n.score, 0.0)
+            scores.setdefault(breed, []).append(n.score)
+        winner = max(votes, key=votes.__getitem__)  # empate: gana la raza del vecino mas parecido
+        # Score devuelto: similitud media de los vecinos de la raza ganadora.
+        return winner, float(np.mean(scores[winner]))
 
     # ------------------------------------------------------------------
     # Helpers de similitud provistos
